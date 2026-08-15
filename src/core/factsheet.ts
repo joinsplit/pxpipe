@@ -190,8 +190,10 @@ export function extractFactSheetEntries(text: string): FactSheetEntry[] {
  * Splits `text` into chunks of `charsPerPage` (use `DENSE_CONTENT_CHARS_PER_IMAGE`
  * from render.ts for the export pipeline), calls `extractFactSheetTokens` on each
  * chunk (each chunk is smaller than MAX_SCAN so no truncation occurs), merges the
- * results across all chunks with first-seen deduplication, then applies a single
- * global priority-budget pass to select the best MAX_TOKENS identifiers.
+ * results across all chunks with first-seen deduplication, re-applies the
+ * substring collapse across the merged set (so a fragment on one page folds into
+ * its most-specific form from another page), then applies a single global
+ * priority-budget pass to select the best MAX_TOKENS identifiers.
  *
  * Returns `{ kept, dropped }` where `dropped` is the count of identifiers that
  * survived extraction across all pages but did not fit in the MAX_TOKENS budget.
@@ -226,9 +228,23 @@ export function extractFactSheetEntriesAllPages(
     }
   }
 
+  // Phase 1 (cross-page) — substring collapse (length-desc): keep the most-specific
+  // form when the same identifier surfaces as both a whole and a fragment on
+  // different pages (e.g. a full URL on page 2 and its path-portion on page 5).
+  // The per-chunk collapse inside `extractFactSheetEntries` only sees its own page,
+  // so without this pass the fragment survives the exact-string dedup above and
+  // spends a second budget slot on the same fact. Same comparator as the
+  // single-chunk pass (length, then lexical) so the result is byte-stable and
+  // independent of page order.
+  const ordered = [...all].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0));
+  const specific: string[] = [];
+  for (const t of ordered) {
+    if (!specific.some((k) => k.includes(t))) specific.push(t);
+  }
+
   // Re-apply the global priority budget so a tier-0 identifier on page 5
   // is never evicted by many tier-1 tokens from page 1.
-  const ranked = all
+  const ranked = specific
     .map((t) => ({ t, tier: priorityTier(t) }))
     .sort((a, b) => a.tier - b.tier || b.t.length - a.t.length || (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
   const kept: FactSheetEntry[] = [];
@@ -239,7 +255,9 @@ export function extractFactSheetEntriesAllPages(
     kept.push({ token: t, count: counts.get(t) ?? 1 });
   }
 
-  return { kept, dropped: all.length - kept.length };
+  // Folded substrings are not "dropped": their information survives in the kept
+  // superstring. `dropped` counts only genuine budget evictions.
+  return { kept, dropped: specific.length - kept.length };
 }
 
 const OPEN =
