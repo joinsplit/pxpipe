@@ -228,36 +228,57 @@ export function extractFactSheetEntriesAllPages(
     }
   }
 
-  // Phase 1 (cross-page) — substring collapse (length-desc): keep the most-specific
-  // form when the same identifier surfaces as both a whole and a fragment on
-  // different pages (e.g. a full URL on page 2 and its path-portion on page 5).
-  // The per-chunk collapse inside `extractFactSheetEntries` only sees its own page,
-  // so without this pass the fragment survives the exact-string dedup above and
-  // spends a second budget slot on the same fact. Same comparator as the
-  // single-chunk pass (length, then lexical) so the result is byte-stable and
-  // independent of page order.
-  const ordered = [...all].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0));
-  const specific: string[] = [];
-  for (const t of ordered) {
-    if (!specific.some((k) => k.includes(t))) specific.push(t);
-  }
-
-  // Re-apply the global priority budget so a tier-0 identifier on page 5
-  // is never evicted by many tier-1 tokens from page 1.
-  const ranked = specific
+  // Rank ALL candidates first, then collapse substrings **during selection**.
+  // Collapsing before ranking is unsound: a tier-0 fragment can be absorbed by a
+  // longer superstring that then loses the budget race, and the fact vanishes
+  // entirely (confirmed by the transcript A/B: 82 lost identifiers). Collapsing at
+  // selection time makes loss impossible by construction — a fragment is only ever
+  // suppressed when the covering superstring actually holds a kept slot.
+  //
+  // Selection rules, walking in rank order (tier, then length-desc, then lexical —
+  // byte-stable and independent of page order):
+  //   1. Fold-down: skip a candidate already covered by a kept token.
+  //   2. Fold-up: if a candidate covers one or more kept tokens, upgrade the
+  //      highest-ranked one in place to the candidate (most-specific form, same
+  //      slot) and drop the other covered slots, freeing budget.
+  //   3. Otherwise keep the candidate if budget remains.
+  // Rules 1–2 still apply when the budget is full, so late-page superstrings can
+  // refine kept facts without evicting unrelated ones.
+  const ranked = all
     .map((t) => ({ t, tier: priorityTier(t) }))
     .sort((a, b) => a.tier - b.tier || b.t.length - a.t.length || (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
   const kept: FactSheetEntry[] = [];
   let urls = 0;
+  let folded = 0;
   for (const { t, tier } of ranked) {
-    if (kept.length >= MAX_TOKENS) break;
-    if (tier === 2 && urls++ >= MAX_URLS) continue;
+    // Rule 1: already covered by a kept superstring — information survives.
+    if (kept.some((k) => k.token.includes(t))) {
+      folded++;
+      continue;
+    }
+    // Rule 2: candidate is the more specific form of kept fragment(s).
+    const coveredIdx = kept.reduce<number[]>((acc, k, i) => {
+      if (t.includes(k.token)) acc.push(i);
+      return acc;
+    }, []);
+    if (coveredIdx.length > 0) {
+      // Upgrade the highest-ranked covered slot; annotate with the superstring's
+      // own occurrence count (×N must describe the token actually shown).
+      kept[coveredIdx[0]] = { token: t, count: counts.get(t) ?? 1 };
+      for (let j = coveredIdx.length - 1; j >= 1; j--) kept.splice(coveredIdx[j], 1);
+      folded += coveredIdx.length;
+      continue;
+    }
+    // Rule 3: genuinely new fact — subject to budget and the URL cap.
+    if (kept.length >= MAX_TOKENS) continue;
+    if (tier === 2 && urls >= MAX_URLS) continue;
+    if (tier === 2) urls++;
     kept.push({ token: t, count: counts.get(t) ?? 1 });
   }
 
   // Folded substrings are not "dropped": their information survives in the kept
   // superstring. `dropped` counts only genuine budget evictions.
-  return { kept, dropped: specific.length - kept.length };
+  return { kept, dropped: all.length - folded - kept.length };
 }
 
 const OPEN =
