@@ -4,6 +4,7 @@ import {
   extractFactSheetEntries,
   extractFactSheetEntriesAllPages,
   factSheetText,
+  priorityTier,
 } from '../src/core/factsheet.js';
 
 describe('factsheet extraction', () => {
@@ -181,10 +182,15 @@ describe('ticket-style codes and occurrence counts', () => {
     const tokens = kept.map((e) => e.token);
     const full = tokens.find((t) => t.includes('https://github.com/joinsplit/pxpipe/pull/93'));
     expect(full).toBeDefined();
-    // No kept token may be a strict substring of another kept token.
+    // No kept token may be a strict substring of another kept token, EXCEPT
+    // when the inner token is a strictly better (lower) tier than the outer:
+    // fold-up must not let a URL swallow e.g. a tier-0 SHA's standalone entry,
+    // so the sheet legitimately carries both forms in that case.
     for (const a of tokens)
       for (const b of tokens) {
-        if (a !== b) expect(b.includes(a)).toBe(false);
+        if (a !== b && b.includes(a)) {
+          expect(priorityTier(a)).toBeLessThan(priorityTier(b));
+        }
       }
   });
 

@@ -94,7 +94,7 @@ const SHAPE_CAMEL = /^(?:[a-z]+|[A-Z][a-z0-9]+)(?:[A-Z][a-z0-9]*)+$/; // tokenLe
 const SHAPE_ASSIGNMENT = /^[A-Z][A-Z0-9_]{2,}=\S+$/; // ACTIVE_MANIFEST=/path
 
 /** Lower tier = higher keep-priority. Pure function of the token → deterministic. */
-function priorityTier(tok: string): 0 | 1 | 2 {
+export function priorityTier(tok: string): 0 | 1 | 2 {
   if (
     SHAPE_ASSIGNMENT.test(tok) ||
     SHAPE_HEX.test(tok) ||
@@ -216,17 +216,24 @@ interface KeptSlot {
  *
  * Walking candidates in rank order (`rankCmp`):
  *   1. Fold-down: skip a candidate covered by a kept token — info survives.
- *   2. Fold-up: if a candidate covers kept token(s), upgrade the best-ranked
- *      covered slot in place to the candidate (most-specific form) and drop
- *      the other covered slots, freeing budget — but only when the URL cap
- *      still holds after the swap: a tier-2 candidate may not sneak past
- *      MAX_URLS via fold-up; the covered fragments stay kept instead.
+ *   2. Fold-up: if a candidate covers kept token(s) of the same or worse
+ *      tier, upgrade the best-ranked covered slot in place to the candidate
+ *      (most-specific form) at the max of their counts, and drop the other
+ *      covered slots, freeing budget — but only when the URL cap still holds
+ *      after the swap: a tier-2 candidate may not sneak past MAX_URLS via
+ *      fold-up; the covered fragments stay kept instead. Covered slots of a
+ *      *better* tier are never displaced (a URL must not swallow a tier-0
+ *      SHA's standalone entry): they stay kept and the candidate competes for
+ *      its own slot under Rule 3, so the sheet carries both forms.
  *   3. Otherwise keep the candidate if the budget and URL cap allow.
  *
  * Refusals stay pending and the walk repeats (bounded by MAX_PASSES): a later
  * fold-up can free slots, and pending candidates are re-offered in rank order
  * so freed budget always goes to the best-ranked survivors — a refusal is
  * never final while better slots can still open (no priority inversion).
+ * These guarantees assume the fixpoint is reached within MAX_PASSES; every
+ * realistic input converges in ≤2 passes, but a deliberately adversarial
+ * candidate set could exhaust the bound, leaving late refusals in `dropped`.
  * Within one pass, once a candidate has been refused for budget (or a URL for
  * the cap), later candidates of the same resource are deferred too, so a slot
  * freed mid-pass cannot be claimed out of rank order. A pending candidate
@@ -254,9 +261,15 @@ function selectByPriority(counts: Map<string, number>): { kept: FactSheetEntry[]
       // Rule 1: already covered by a kept superstring — fold, information survives.
       if (kept.some((k) => covers(k.token, cand.t))) continue;
       // Rule 2: candidate is the more specific form of kept fragment(s).
+      // Tier guard: a worse-tier candidate must never displace a better-tier
+      // slot (a tier-2 URL swallowing a tier-0 SHA would erase the module's
+      // highest-priority fact class). Better-tier covered slots stay kept —
+      // the sheet carries both forms — and the candidate competes for its own
+      // slot under Rule 3.
       const coveredIdx: number[] = [];
       for (let i = 0; i < kept.length; i++) {
-        if (covers(cand.t, (kept[i] as KeptSlot).token)) coveredIdx.push(i);
+        const k = kept[i] as KeptSlot;
+        if (covers(cand.t, k.token) && k.tier >= cand.tier) coveredIdx.push(i);
       }
       if (coveredIdx.length > 0) {
         const urlsAfter =
@@ -268,14 +281,21 @@ function selectByPriority(counts: Map<string, number>): { kept: FactSheetEntry[]
           continue;
         }
         let best = coveredIdx[0] as number;
+        // Preserve the folded facts' tally: a fragment's occurrences are
+        // occurrences of the same identifier family, so the merged slot
+        // carries the max of the candidate's own count and the folded slots'
+        // counts (sum would double-count fragments matched inside the
+        // superstring's own occurrences).
+        let mergedCount = counts.get(cand.t) ?? 1;
         for (const i of coveredIdx) {
           const cur = kept[i] as KeptSlot;
           const b = kept[best] as KeptSlot;
+          mergedCount = Math.max(mergedCount, cur.count);
           if (rankCmp({ t: cur.token, c: cur.count, tier: cur.tier }, { t: b.token, c: b.count, tier: b.tier }, elite) < 0) {
             best = i;
           }
         }
-        kept[best] = { token: cand.t, count: counts.get(cand.t) ?? 1, tier: cand.tier };
+        kept[best] = { token: cand.t, count: mergedCount, tier: cand.tier };
         for (let j = coveredIdx.length - 1; j >= 0; j--) {
           const idx = coveredIdx[j] as number;
           if (idx !== best) kept.splice(idx, 1);
