@@ -4,6 +4,7 @@ import {
   extractFactSheetEntries,
   extractFactSheetEntriesAllPages,
   factSheetText,
+  priorityTier,
 } from '../src/core/factsheet.js';
 
 describe('factsheet extraction', () => {
@@ -167,6 +168,39 @@ describe('ticket-style codes and occurrence counts', () => {
     const hit = kept.find((e) => e.token === 'TICK-42');
     expect(hit).toBeDefined();
     expect(hit!.count).toBe(5);
+  });
+
+  it('collapses a cross-page substring into its most-specific form (one budget slot)', () => {
+    // Full URL on page 1, bare path-portion on page 2. Per-chunk collapse cannot
+    // see across the page boundary; the merge must fold the fragment so one fact
+    // never spends two budget slots.
+    const page1 = 'see https://github.com/joinsplit/pxpipe/pull/93 for the fix' + ' x'.repeat(20);
+    const page2 = 'the branch behind joinsplit/pxpipe/pull/93 is merged now' + ' y'.repeat(20);
+    const pageSize = Math.max(page1.length, page2.length);
+    const text = page1.padEnd(pageSize, ' ') + page2.padEnd(pageSize, ' ');
+    const { kept } = extractFactSheetEntriesAllPages(text, pageSize);
+    const tokens = kept.map((e) => e.token);
+    const full = tokens.find((t) => t.includes('https://github.com/joinsplit/pxpipe/pull/93'));
+    expect(full).toBeDefined();
+    // No kept token may be a strict substring of another kept token, EXCEPT
+    // when the inner token is a strictly better (lower) tier than the outer:
+    // fold-up must not let a URL swallow e.g. a tier-0 SHA's standalone entry,
+    // so the sheet legitimately carries both forms in that case.
+    for (const a of tokens)
+      for (const b of tokens) {
+        if (a !== b && b.includes(a)) {
+          expect(priorityTier(a)).toBeLessThan(priorityTier(b));
+        }
+      }
+  });
+
+  it('does not count folded substrings as dropped', () => {
+    const page1 = 'https://github.com/joinsplit/pxpipe/pull/93 referenced' + ' x'.repeat(20);
+    const page2 = 'fragment joinsplit/pxpipe/pull/93 again' + ' y'.repeat(30);
+    const pageSize = Math.max(page1.length, page2.length);
+    const text = page1.padEnd(pageSize, ' ') + page2.padEnd(pageSize, ' ');
+    const { dropped } = extractFactSheetEntriesAllPages(text, pageSize);
+    expect(dropped).toBe(0);
   });
 
   it('keeps camelCase identifiers that models confabulate off dense images', () => {

@@ -8,7 +8,7 @@
  * module extracts those tokens so they ride next to the image as plain text: the model
  * quotes them without re-reading the PNG, and they stay in the cached prefix.
  *
- * Deterministic by construction (fixed pattern order, length-desc/lexical sort, no
+ * Deterministic by construction (fixed pattern order, tier/count-desc/length-desc/lexical sort, no
  * Date/random) → the emitted text is byte-stable across turns and never busts the
  * Anthropic prompt cache. Empirically ~5% of source chars on production history
  * (median 4.9%, max 12.1%, N=10), which preserves the imaging token win.
@@ -60,6 +60,14 @@ const MAX_SCAN = 262_144; // defensive input bound; tool_results are already pag
 // Match render DENSE_CONTENT_CHARS_PER_IMAGE without importing render (cycle-free).
 const FACTSHEET_PAGE_CHARS = 28_080;
 const MAX_CHUNK = 512; // whitespace-free chunks longer than this are blobs (base64, minified) — skip
+// Global bound on distinct candidates entering one selection pass (all pages of one
+// sheet). MAX_SEEN bounds a single page; without a cross-page bound a multi-MB
+// adversarial text could feed selection O(pages·MAX_SEEN) candidates and the
+// substring rules degrade quadratically. First-seen wins → deterministic.
+const MAX_ALL = 8192;
+// Fixpoint bound for the selection walk. Real sheets settle in ≤3 passes; the cap
+// only exists so adversarial candidate sets cannot force O(candidates) passes.
+const MAX_PASSES = 16;
 
 /** Budget priority by token SHAPE, not length — length is anti-correlated with
  *  OCR-risk×consequence: a 70-char URL is structured and reconstructable, while a 7-char
@@ -80,13 +88,13 @@ const SHAPE_CAMEL = /^(?:[a-z]+|[A-Z][a-z0-9]+)(?:[A-Z][a-z0-9]*)+$/; // tokenLe
 // Tier-0 assignment is deliberately UPPERCASE-only. Lowercase `field=value` is still
 // captured (see PATTERNS) so the label↔value binding survives, but it stays out of tier 0:
 // log lines carry one on every row, so promoting them floods the top tier, and because the
-// budget fills longest-first the `req=` prefix also inflates an 8-char hex id past a 9-char
+// budget fills high-count/longest-first the `req=` prefix also inflates an 8-char hex id past a 9-char
 // ticket code — evicting the rare token the sheet exists to preserve. Rarity, not shape, is
 // what makes `dur=4439` worth keeping, and tier 1 is where that trade lands correctly.
 const SHAPE_ASSIGNMENT = /^[A-Z][A-Z0-9_]{2,}=\S+$/; // ACTIVE_MANIFEST=/path
 
 /** Lower tier = higher keep-priority. Pure function of the token → deterministic. */
-function priorityTier(tok: string): 0 | 1 | 2 {
+export function priorityTier(tok: string): 0 | 1 | 2 {
   if (
     SHAPE_ASSIGNMENT.test(tok) ||
     SHAPE_HEX.test(tok) ||
@@ -104,6 +112,222 @@ function priorityTier(tok: string): 0 | 1 | 2 {
   }
   if (SHAPE_URL.test(tok)) return 2;
   return 1;
+}
+
+interface RankedCand {
+  readonly t: string;
+  readonly c: number;
+  readonly tier: 0 | 1 | 2;
+}
+
+/** At most this many budget slots may be claimed by count rank; every other
+ *  slot is contested by the original tier/length order. Pure count-desc was
+ *  measured (40-session probe) to evict ~73 singletons per session — 657
+ *  UUID/hex one-offs across the corpus — in favour of identifiers rendered
+ *  dozens of times, which are the tokens *least* at risk from rasterization.
+ *  A bounded elite keeps both populations. */
+export const FREQ_SLOTS = 24;
+/** A token must recur at least this often to claim an elite slot: count 1–2
+ *  is noise-level and must never jump the length queue. */
+export const MIN_ELITE_COUNT = 3;
+
+/** The top FREQ_SLOTS candidates by (count, tier, length, lexical), among
+ *  non-URL tokens recurring ≥ MIN_ELITE_COUNT times. Deterministic: counts
+ *  are whole-document sums, and the election key is a total order. */
+function electElite(cands: readonly RankedCand[]): Set<string> {
+  return new Set(
+    cands
+      .filter((x) => x.tier !== 2 && x.c >= MIN_ELITE_COUNT)
+      .sort(
+        (a, b) =>
+          b.c - a.c ||
+          a.tier - b.tier ||
+          b.t.length - a.t.length ||
+          (a.t < b.t ? -1 : a.t > b.t ? 1 : 0),
+      )
+      .slice(0, FREQ_SLOTS)
+      .map((x) => x.t),
+  );
+}
+
+/** Total rank order: tier, then elite membership (count-desc among elites),
+ *  then length-desc, then lexical — byte-stable and independent of Map/Set
+ *  iteration or page order (counts are whole-document sums, and the elite set
+ *  is a pure function of them). Frequent identifiers get a bounded fast lane
+ *  (FREQ_SLOTS) so they cannot be starved by long one-off paths, while
+ *  singleton ids — the tokens the sheet exists to preserve — keep the
+ *  remaining slots under the original length-first order; fold-up (Rule 2)
+ *  still upgrades kept fragments to their most-specific superstring when one
+ *  arrives later in the walk. */
+function rankCmp(a: RankedCand, b: RankedCand, elite: ReadonlySet<string>): number {
+  const ae = elite.has(a.t);
+  const be = elite.has(b.t);
+  return (
+    a.tier - b.tier ||
+    Number(be) - Number(ae) ||
+    (ae && be ? b.c - a.c : 0) ||
+    b.t.length - a.t.length ||
+    (a.t < b.t ? -1 : a.t > b.t ? 1 : 0)
+  );
+}
+
+const DIGIT = /[0-9]/;
+const ALPHA = /[A-Za-z]/;
+
+/** A character-class boundary: the neighbour is absent, a separator, or of a
+ *  different alphanumeric class than the fragment's edge character. */
+function isBoundary(adjacent: string, edge: string): boolean {
+  if (adjacent === '') return true;
+  const aDigit = DIGIT.test(adjacent);
+  const aAlpha = ALPHA.test(adjacent);
+  if (!aDigit && !aAlpha) return true; // punctuation / separator
+  return aDigit ? !DIGIT.test(edge) : !ALPHA.test(edge);
+}
+
+/** True when `frag` occurs inside `sup` at a token boundary on both sides.
+ *  Raw `includes` folds genuinely distinct identifiers that collide by
+ *  coincidence (`0.13.1` sits inside `10.13.11` at offset 1); requiring a
+ *  boundary keeps real fragment folds (`lib/x.ts` inside `src/lib/x.ts`,
+ *  `1.2` inside `v1.2.3` — class transition) and rejects the collisions. */
+function covers(sup: string, frag: string): boolean {
+  let idx = sup.indexOf(frag);
+  while (idx !== -1) {
+    const before = idx > 0 ? sup.charAt(idx - 1) : '';
+    const after = idx + frag.length < sup.length ? sup.charAt(idx + frag.length) : '';
+    if (isBoundary(before, frag.charAt(0)) && isBoundary(after, frag.charAt(frag.length - 1))) {
+      return true;
+    }
+    idx = sup.indexOf(frag, idx + 1);
+  }
+  return false;
+}
+
+interface KeptSlot {
+  token: string;
+  count: number;
+  tier: 0 | 1 | 2;
+}
+
+/**
+ * The single selection pass shared by the per-page and merged-page extractors:
+ * substrings collapse **during** budget selection, never before it, so a
+ * fragment is only ever suppressed when its covering superstring actually
+ * holds a kept slot.
+ *
+ * Walking candidates in rank order (`rankCmp`):
+ *   1. Fold-down: skip a candidate covered by a kept token — info survives.
+ *   2. Fold-up: if a candidate covers kept token(s) of the same or worse
+ *      tier, upgrade the best-ranked covered slot in place to the candidate
+ *      (most-specific form) at the max of their counts, and drop the other
+ *      covered slots, freeing budget — but only when the URL cap still holds
+ *      after the swap: a tier-2 candidate may not sneak past MAX_URLS via
+ *      fold-up; the covered fragments stay kept instead. Covered slots of a
+ *      *better* tier are never displaced (a URL must not swallow a tier-0
+ *      SHA's standalone entry): they stay kept and the candidate competes for
+ *      its own slot under Rule 3, so the sheet carries both forms.
+ *   3. Otherwise keep the candidate if the budget and URL cap allow.
+ *
+ * Refusals stay pending and the walk repeats (bounded by MAX_PASSES): a later
+ * fold-up can free slots, and pending candidates are re-offered in rank order
+ * so freed budget always goes to the best-ranked survivors — a refusal is
+ * never final while better slots can still open (no priority inversion).
+ * These guarantees assume the fixpoint is reached within MAX_PASSES; every
+ * realistic input converges in ≤2 passes, but a deliberately adversarial
+ * candidate set could exhaust the bound, leaving late refusals in `dropped`.
+ * Within one pass, once a candidate has been refused for budget (or a URL for
+ * the cap), later candidates of the same resource are deferred too, so a slot
+ * freed mid-pass cannot be claimed out of rank order. A pending candidate
+ * covered by a later-installed superstring folds instead of dropping.
+ * Terminates: a pass either resolves ≥1 pending candidate or is a fixpoint.
+ *
+ * `dropped` = candidates still pending at the fixpoint — genuine evictions
+ * whose information survives nowhere in the kept sheet.
+ */
+function selectByPriority(counts: Map<string, number>): { kept: FactSheetEntry[]; dropped: number } {
+  const cands: RankedCand[] = [...counts.keys()].map((t) => ({
+    t,
+    c: counts.get(t) ?? 1,
+    tier: priorityTier(t),
+  }));
+  const elite = electElite(cands);
+  let pending: RankedCand[] = cands.sort((a, b) => rankCmp(a, b, elite));
+  const kept: KeptSlot[] = [];
+  let urls = 0;
+  for (let pass = 0; pass < MAX_PASSES && pending.length > 0; pass++) {
+    const next: RankedCand[] = [];
+    let budgetBlocked = false; // a better-ranked candidate was refused for budget this pass
+    let urlBlocked = false; // a better-ranked URL was refused for the cap this pass
+    for (const cand of pending) {
+      // Rule 1: already covered by a kept superstring — fold, information survives.
+      if (kept.some((k) => covers(k.token, cand.t))) continue;
+      // Rule 2: candidate is the more specific form of kept fragment(s).
+      // Tier guard: a worse-tier candidate must never displace a better-tier
+      // slot (a tier-2 URL swallowing a tier-0 SHA would erase the module's
+      // highest-priority fact class). Better-tier covered slots stay kept —
+      // the sheet carries both forms — and the candidate competes for its own
+      // slot under Rule 3.
+      const coveredIdx: number[] = [];
+      for (let i = 0; i < kept.length; i++) {
+        const k = kept[i] as KeptSlot;
+        if (covers(cand.t, k.token) && k.tier >= cand.tier) coveredIdx.push(i);
+      }
+      if (coveredIdx.length > 0) {
+        const urlsAfter =
+          urls - coveredIdx.filter((i) => (kept[i] as KeptSlot).tier === 2).length + (cand.tier === 2 ? 1 : 0);
+        if (urlsAfter > MAX_URLS) {
+          // Refusing the upgrade keeps the covered fragments — info preserved, cap honest.
+          urlBlocked = true;
+          next.push(cand);
+          continue;
+        }
+        let best = coveredIdx[0] as number;
+        // Preserve the folded facts' tally: a fragment's occurrences are
+        // occurrences of the same identifier family, so the merged slot
+        // carries the max of the candidate's own count and the folded slots'
+        // counts (sum would double-count fragments matched inside the
+        // superstring's own occurrences).
+        let mergedCount = counts.get(cand.t) ?? 1;
+        for (const i of coveredIdx) {
+          const cur = kept[i] as KeptSlot;
+          const b = kept[best] as KeptSlot;
+          mergedCount = Math.max(mergedCount, cur.count);
+          if (rankCmp({ t: cur.token, c: cur.count, tier: cur.tier }, { t: b.token, c: b.count, tier: b.tier }, elite) < 0) {
+            best = i;
+          }
+        }
+        kept[best] = { token: cand.t, count: mergedCount, tier: cand.tier };
+        for (let j = coveredIdx.length - 1; j >= 0; j--) {
+          const idx = coveredIdx[j] as number;
+          if (idx !== best) kept.splice(idx, 1);
+        }
+        urls = urlsAfter;
+        continue;
+      }
+      // Rule 3: genuinely new fact — subject to budget, URL cap, and rank fairness.
+      if (kept.length >= MAX_TOKENS) {
+        budgetBlocked = true;
+        next.push(cand);
+        continue;
+      }
+      if (cand.tier === 2 && (urls >= MAX_URLS || urlBlocked)) {
+        urlBlocked = true;
+        next.push(cand);
+        continue;
+      }
+      if (budgetBlocked) {
+        next.push(cand);
+        continue;
+      }
+      if (cand.tier === 2) urls++;
+      kept.push({ token: cand.t, count: counts.get(cand.t) ?? 1, tier: cand.tier });
+    }
+    if (next.length === pending.length) {
+      pending = next;
+      break; // fixpoint — no pending candidate can make progress
+    }
+    pending = next;
+  }
+  return { kept: kept.map(({ token, count }) => ({ token, count })), dropped: pending.length };
 }
 
 /**
@@ -134,11 +358,21 @@ export interface FactSheetEntry {
  * Counts make the fact sheet a *quantitative* index: tally questions over imaged
  * content ("how many lines mention CODE-X?") become answerable from text instead
  * of from counting rows of 5×8 px glyphs — the one operation page images are worst
- * at. The kept-token SET and its order are byte-identical to the pre-count
- * behaviour; only counts are new. Same-token spans matched by two patterns are
- * deduped by offset so a token is never double-counted.
+ * at. Same-token spans matched by two patterns are deduped by offset so a token
+ * is never double-counted.
  */
 export function extractFactSheetEntries(text: string): FactSheetEntry[] {
+  return selectByPriority(collectCounts(text)).kept;
+}
+
+/** Scan `text` and return deduped token → occurrence count in first-seen order.
+ *  Pure counting — no collapse, no budget. Policy lives in `selectByPriority`,
+ *  applied exactly once per sheet: when the per-page extractor also collapsed
+ *  and budgeted, a fragment could be absorbed into a superstring that then lost
+ *  the page-local budget/URL-cap race, erasing the fact before the merge layer
+ *  ever saw it. Splitting counting from selection removes that loss class at
+ *  both the page and the merge level by construction. */
+function collectCounts(text: string): Map<string, number> {
   const scan = text.length > MAX_SCAN ? text.slice(0, MAX_SCAN) : text;
   const counts = new Map<string, number>();
   for (const chunk of scan.split(/\s+/)) {
@@ -160,43 +394,23 @@ export function extractFactSheetEntries(text: string): FactSheetEntry[] {
     }
     if (counts.size >= MAX_SEEN) break;
   }
-  // Phase 1 — substring collapse (length-desc): keep the most-specific form, folding e.g.
-  // a URL's path-portion into the full URL. Cross-tier on purpose. Total order (length,
-  // then lexical) so the result is independent of Set iteration order.
-  const ordered = [...counts.keys()].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0));
-  const specific: string[] = [];
-  for (const t of ordered) {
-    if (!specific.some((k) => k.includes(t))) specific.push(t);
-  }
-  // Phase 2 — allocate the budget by priority tier (shape, not length) so short,
-  // zero-redundancy tokens (SHAs, ports, flags) can never be evicted by long low-risk URLs.
-  // URLs are kept only as a few exemplars. Comparator is total → byte-stable output.
-  const ranked = specific
-    .map((t) => ({ t, tier: priorityTier(t) }))
-    .sort((a, b) => a.tier - b.tier || b.t.length - a.t.length || (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
-  const kept: string[] = [];
-  let urls = 0;
-  for (const { t, tier } of ranked) {
-    if (kept.length >= MAX_TOKENS) break;
-    if (tier === 2 && urls++ >= MAX_URLS) continue;
-    kept.push(t);
-  }
-  return kept.map((t) => ({ token: t, count: counts.get(t) ?? 1 }));
+  return counts;
 }
 
 /**
  * Page-aware variant of `extractFactSheetTokens` for large source texts.
  *
  * Splits `text` into chunks of `charsPerPage` (use `DENSE_CONTENT_CHARS_PER_IMAGE`
- * from render.ts for the export pipeline), calls `extractFactSheetTokens` on each
- * chunk (each chunk is smaller than MAX_SCAN so no truncation occurs), merges the
- * results across all chunks with first-seen deduplication, then applies a single
- * global priority-budget pass to select the best MAX_TOKENS identifiers.
+ * from render.ts for the export pipeline), counts raw candidates per chunk (each
+ * chunk is bounded by MAX_SCAN so no truncation occurs), merges the counts across
+ * all chunks (first-seen order, bounded by MAX_ALL), then runs the single global
+ * `selectByPriority` pass. Collapse and budget are applied exactly once, over the
+ * whole document — never page-locally — so a page-level race can never erase a
+ * fact before the merge layer sees it.
  *
  * Returns `{ kept, dropped }` where `dropped` is the count of identifiers that
- * survived extraction across all pages but did not fit in the MAX_TOKENS budget.
- *
- * Does NOT mutate the behaviour of `extractFactSheetTokens` or `factSheetText`.
+ * survived extraction across all pages, did not fit the MAX_TOKENS/URL budget,
+ * and are not covered by any kept token.
  */
 export function extractFactSheetTokensAllPages(
   text: string,
@@ -212,34 +426,29 @@ export function extractFactSheetEntriesAllPages(
   text: string,
   charsPerPage: number,
 ): { kept: FactSheetEntry[]; dropped: number } {
+  // Guard the page size: a dynamically computed 0/NaN/negative `charsPerPage`
+  // would make pageCount Infinity and every slice() `''` — an infinite loop.
+  const perPage = Number.isFinite(charsPerPage) && charsPerPage >= 1
+    ? Math.min(Math.floor(charsPerPage), MAX_SCAN)
+    : MAX_SCAN;
+
+  // Walk the text in page-sized chunks, merging RAW counts — never the budgeted
+  // per-page output. Budget and collapse are applied exactly once, globally, in
+  // `selectByPriority`: a per-page budget race could erase a fact before the
+  // merge layer ever saw it (confirmed by the transcript A/B: 82 lost
+  // identifiers). Each chunk is ≤ MAX_SCAN so no truncation occurs within one.
   const counts = new Map<string, number>();
-  const all: string[] = [];
-
-  // Walk the text in page-sized chunks. Each chunk is ≤ charsPerPage < MAX_SCAN,
-  // so extractFactSheetEntries will not truncate within a chunk.
-  const pageCount = Math.max(1, Math.ceil(text.length / charsPerPage));
+  const pageCount = Math.max(1, Math.ceil(text.length / perPage));
   for (let i = 0; i < pageCount; i++) {
-    const chunk = text.slice(i * charsPerPage, (i + 1) * charsPerPage);
-    for (const { token, count } of extractFactSheetEntries(chunk)) {
-      if (!counts.has(token)) all.push(token);
-      counts.set(token, (counts.get(token) ?? 0) + count);
+    const chunk = text.slice(i * perPage, (i + 1) * perPage);
+    for (const [tok, n] of collectCounts(chunk)) {
+      counts.set(tok, (counts.get(tok) ?? 0) + n);
     }
+    // Global candidate bound: keeps selectByPriority's pending-set (and the
+    // O(candidates × kept) pass cost) bounded on adversarial many-page input.
+    if (counts.size >= MAX_ALL) break;
   }
-
-  // Re-apply the global priority budget so a tier-0 identifier on page 5
-  // is never evicted by many tier-1 tokens from page 1.
-  const ranked = all
-    .map((t) => ({ t, tier: priorityTier(t) }))
-    .sort((a, b) => a.tier - b.tier || b.t.length - a.t.length || (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
-  const kept: FactSheetEntry[] = [];
-  let urls = 0;
-  for (const { t, tier } of ranked) {
-    if (kept.length >= MAX_TOKENS) break;
-    if (tier === 2 && urls++ >= MAX_URLS) continue;
-    kept.push({ token: t, count: counts.get(t) ?? 1 });
-  }
-
-  return { kept, dropped: all.length - kept.length };
+  return selectByPriority(counts);
 }
 
 const OPEN =
