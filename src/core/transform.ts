@@ -131,6 +131,23 @@ export interface TransformOptions {
    *  glyph-fill). ON by default (98.95% char accuracy at L1 OCR eval, +1pp vs baseline).
    *  Hard newlines become visible ↵ glyphs — tell the model via system prompt. */
   reflow?: boolean;
+  /** Prefix-stable budget accounting for tool_result imaging (cache-hit alignment).
+   *
+   *  When true (default), each tool_result's image-vs-text decision may depend only
+   *  on wire state AT OR BEFORE that block's position in the transcript: our own
+   *  images emitted so far plus the caller's native images in messages up to and
+   *  including the current one. Native images that arrive in LATER turns can no
+   *  longer flip a decision that an earlier request already made — the byte-exact
+   *  rendering of every old tool_result replays, so the provider's prefix cache
+   *  keeps hitting. The provider-wide invariants (image count cap, byte budget)
+   *  are enforced AFTER the walk by an emergency valve that un-images the NEWEST
+   *  committed groups first — suffix damage only, never prefix damage.
+   *
+   *  When false, legacy behaviour: decisions read the whole-request totals
+   *  (including natives the model hasn't "reached" yet), which is maximally
+   *  budget-accurate per request but re-keys the entire prefix whenever tail
+   *  natives shift a historical decision. */
+  prefixStableBudgets?: boolean;
   /** Caller fidelity hint: return `true` for a block that must stay as text (IDs,
    *  hashes, file paths — content where mis-OCR would be silent and wrong). Only
    *  consulted on per-block live-region paths (reminders, tool_results). A throwing
@@ -163,6 +180,7 @@ const DEFAULTS: Required<TransformOptions> = {
   reflow: true,
   keepSharp: () => false,
   emitRecoverable: false,
+  prefixStableBudgets: true,
   // GPT-only knobs; the Anthropic transform ignores them but Required<> needs them.
   collapseHistory: true,
   gptHistory: {},
@@ -737,6 +755,9 @@ export interface TransformInfo {
   historyTextChars?: number;
   /** Blocks pinned as text by the caller's `keepSharp` predicate this request. */
   keptSharpBlocks?: number;
+  /** tool_result groups un-imaged by the prefix-stable emergency valve (newest-first)
+   *  because prefix-pure decisions oversubscribed the wire caps this request. */
+  prefixBudgetReverts?: number;
   /** Imaged live-region blocks with original text + provenance, when `emitRecoverable`. */
   recoverable?: RecoverableBlock[];
   truncatedToolResults?: number;
@@ -2641,7 +2662,71 @@ export async function transformRequest(
   // `imageHeadroom(info)` is the headroom left after the collapse spent its
   // share. Out of headroom degrades to sharp text, which is the safe direction.
   if (o.compressToolResults) {
+    // ── Prefix-stable budget accounting ────────────────────────────────────
+    // Cache-hit alignment: a block's image-vs-text decision must be a pure
+    // function of the transcript AT OR BEFORE the block, or a native image
+    // pasted in a later turn flips a historical decision and re-keys every
+    // byte after it. `nativesSeen`/`nativeBytesSeen` accumulate the caller's
+    // images message-by-message as the walk advances; `hr()`/`bhr()` price
+    // only what is behind the cursor. The request-wide caps are enforced
+    // after the walk by the valve below, which damages the SUFFIX only.
+    // (History tuning ran before this stage on whole-request totals; its
+    // blast radius is the one live chunk, which re-renders each turn anyway.)
+    let nativesSeen = 0;
+    let nativeBytesSeen = 0;
+    const hr = (): number =>
+      o.prefixStableBudgets
+        ? Math.max(
+            0,
+            ANTHROPIC_MAX_IMAGES - HISTORY_IMAGE_SAFETY_MARGIN - info.imageCount - nativesSeen,
+          )
+        : imageHeadroom(info);
+    const bhr = (): number =>
+      o.prefixStableBudgets
+        ? Math.max(0, o.maxImageBytes - info.imageBytes - nativeBytesSeen)
+        : imageByteHeadroom(info, o.maxImageBytes);
+    // Journal of imaged groups, oldest→newest, with the counter state captured
+    // BEFORE each group spent budget. The valve pops newest-first, so restoring
+    // a snapshot is exact: within this stage only journaled groups mutate the
+    // image counters, and everything newer has already been popped.
+    interface CommittedGroup {
+      msg: { content?: unknown };
+      idx: number;
+      original: ContentBlock;
+      snap: {
+        imageCount: number;
+        imageBytes: number;
+        imagePixels: number;
+        toolResultImgs: number;
+        compressedChars: number;
+        droppedChars: number;
+        omittedChars: number;
+        truncatedToolResults: number;
+        pngs: number;
+        dims: number;
+      };
+    }
+    const committed: CommittedGroup[] = [];
+    const snapCounters = (): CommittedGroup['snap'] => ({
+      imageCount: info.imageCount,
+      imageBytes: info.imageBytes,
+      imagePixels: info.imagePixels ?? 0,
+      toolResultImgs: info.toolResultImgs ?? 0,
+      compressedChars: info.compressedChars,
+      droppedChars: info.droppedChars ?? 0,
+      omittedChars: info.omittedChars ?? 0,
+      truncatedToolResults: info.truncatedToolResults ?? 0,
+      pngs: info.imagePngs?.length ?? 0,
+      dims: info.imageDims?.length ?? 0,
+    });
     for (const msg of req.messages ?? []) {
+      // Count this message's own natives BEFORE deciding its blocks: a past
+      // message never changes, so including same-message natives is stable
+      // and keeps the count conservative.
+      if (o.prefixStableBudgets) {
+        nativesSeen += countNativeImages([msg]);
+        nativeBytesSeen += countNativeImageBytes([msg]);
+      }
       if (msg.role !== 'user' || !Array.isArray(msg.content)) continue;
       const rewritten: ContentBlock[] = [];
       let changed = false;
@@ -2653,6 +2738,9 @@ export async function transformRequest(
             rewritten.push(blk);
             continue;
           }
+          // Counter state before this group spends anything — the valve's
+          // restore point if request-wide caps end up oversubscribed.
+          const groupSnap = snapCounters();
           const innerRaw = tr.content;
           if (typeof innerRaw === 'string') {
             // Caller fidelity override: pin this tool_result as text.
@@ -2665,7 +2753,8 @@ export async function transformRequest(
             // Hard wire cap: the client's own images plus ours must stay
             // under the provider's limit, else the WHOLE request is rejected.
             // Out of headroom → keep the text sharp; a big body beats a 400.
-            if (imageHeadroom(info) <= 0) {
+            // Prefix-pure: only images at or behind this block count (see hr()).
+            if (hr() <= 0) {
               bumpPassthrough(info, 'image_budget');
               info.imageBudgetSkips = (info.imageBudgetSkips ?? 0) + 1;
               rewritten.push(blk);
@@ -2685,7 +2774,7 @@ export async function transformRequest(
               // The per-result cap is the SMALLER of the configured max and what
               // is actually left on the wire — the headroom shrinks as earlier
               // results spend it, so each result sees the live number.
-              const resultImageCap = Math.min(o.maxImagesPerToolResult, imageHeadroom(info));
+              const resultImageCap = Math.min(o.maxImagesPerToolResult, hr());
               const linesPerImage = Math.max(
                 1,
                 Math.floor((denseGeo.maxHeightPx - 2 * PAD_Y) / renderCellHeight(denseGeo.style)),
@@ -2718,13 +2807,13 @@ export async function transformRequest(
               // alike. A half-imaged result would ship pages without the text
               // they replaced.
               const groupBytes = imgs.reduce((sum, img) => sum + approxBlockBytes(img), 0);
-              if (imgs.length > imageHeadroom(info)) {
+              if (imgs.length > hr()) {
                 bumpPassthrough(info, 'image_budget');
                 info.imageBudgetSkips = (info.imageBudgetSkips ?? 0) + 1;
                 rewritten.push(blk);
                 continue;
               }
-              if (groupBytes > imageByteHeadroom(info, o.maxImageBytes)) {
+              if (groupBytes > bhr()) {
                 bumpPassthrough(info, 'image_budget');
                 info.imageByteSkips = (info.imageByteSkips ?? 0) + 1;
                 rewritten.push(blk);
@@ -2776,7 +2865,7 @@ export async function transformRequest(
                 continue;
               }
               // Hard wire cap — see the string-content path above.
-              if (imageHeadroom(info) <= 0) {
+              if (hr() <= 0) {
                 bumpPassthrough(info, 'image_budget');
                 info.imageBudgetSkips = (info.imageBudgetSkips ?? 0) + 1;
                 newInner.push(ib as TextBlock | ImageBlock);
@@ -2800,7 +2889,7 @@ export async function transformRequest(
                 1,
                 Math.floor((denseGeo.maxHeightPx - 2 * PAD_Y) / renderCellHeight(denseGeo.style)),
               );
-              const resultImageCap = Math.min(o.maxImagesPerToolResult, imageHeadroom(info));
+              const resultImageCap = Math.min(o.maxImagesPerToolResult, hr());
               const paged = truncateForBudget(
                 innerTextR,
                 resultImageCap,
@@ -2825,13 +2914,13 @@ export async function transformRequest(
               // Verify against the actual render and drop OUR images rather than
               // ship a request the provider rejects outright.
               const partBytes = imgs.reduce((sum, img) => sum + approxBlockBytes(img), 0);
-              if (imgs.length > imageHeadroom(info)) {
+              if (imgs.length > hr()) {
                 bumpPassthrough(info, 'image_budget');
                 info.imageBudgetSkips = (info.imageBudgetSkips ?? 0) + 1;
                 newInner.push(ib as TextBlock | ImageBlock);
                 continue;
               }
-              if (partBytes > imageByteHeadroom(info, o.maxImageBytes)) {
+              if (partBytes > bhr()) {
                 bumpPassthrough(info, 'image_budget');
                 info.imageByteSkips = (info.imageByteSkips ?? 0) + 1;
                 newInner.push(ib as TextBlock | ImageBlock);
