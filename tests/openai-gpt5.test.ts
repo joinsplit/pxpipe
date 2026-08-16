@@ -1064,7 +1064,8 @@ describe('resolveGptProfile (Claude on Responses)', () => {
     expect(p.style.font).toBe('spleen-5x8');
     expect(resolveGptProfile('claude-3-5-opus').maxHeightPx).toBe(728);
     expect(resolveGptProfile('claude-3-5-opus').stripCols).toBe(312);
-    expect(resolveGptProfile('claude-fable-5').maxHeightPx).toBe(728);
+    // Fable is high-res tier since the tall-page change: 2000-px pages, same 312 cols.
+    expect(resolveGptProfile('claude-fable-5').maxHeightPx).toBe(2000);
     expect(resolveGptProfile('claude-fable-5').stripCols).toBe(312);
     expect(resolveGptProfile('claude-fable-5').minCompressTokens).toBeUndefined();
     for (const model of [

@@ -1,6 +1,7 @@
 import {
   MAX_HEIGHT_PX as ANTHROPIC_MAX_HEIGHT_PX,
   ANTHROPIC_SLAB_COLS as ANTHROPIC_STRIP_COLS,
+  densePageGeometry,
 } from './render.js';
 import { BASE_HISTORY, BASE_STYLE } from './profile-base.js';
 import type { GptModelProfile, GptRenderStyle } from './gpt-model-profiles.js';
@@ -24,7 +25,14 @@ export const CLAUDE_PROFILE: GptModelProfile = {
   cacheReadRate: 0.1,
   outputRate: 5,
   stripCols: ANTHROPIC_STRIP_COLS,
-  maxHeightPx: ANTHROPIC_MAX_HEIGHT_PX,
+  // Tall pages (2026-08-16): 312×2000 instead of 312×728. Chars/patch-token is
+  // flat across the two shapes (3.55 vs 3.54 realized on session 342dbe88's
+  // 300k-char text, WYSIWYG count_tokens probe within ~3% of the patch model),
+  // so the win is structural: 2.76× fewer page boundaries — the cache-churn
+  // sites behind the ~295k INVALIDATION events — and less per-image framing.
+  // Single-sourced from densePageGeometry so the probe and production cannot
+  // drift. Fable-dense only: legible and legacy profiles pin 728 below.
+  maxHeightPx: densePageGeometry('high-res').maxHeightPx,
   visionTier: 'high-res',
   factSheetFormat: 'full',
   // BASE_HISTORY.maxImages is a page count, and a page is not a fixed amount of
@@ -65,7 +73,13 @@ export const CLAUDE_PROFILE: GptModelProfile = {
   // call/output state are preserved exactly as in 'pairs'.
   history: {
     ...BASE_HISTORY,
-    maxImages: 96,
+    // 34, not 96: the 96 cap was a latency budget derived on 728-px pages
+    // (first-byte p50/p95 vs image count, n=11k), and latency tracks pixel
+    // volume, not image count. 34 tall pages ≈ 93 standard-page-equivalents of
+    // pixels — the same budget — while coverage is unchanged (34×77,688 =
+    // 2.64M chars vs 96×28,080 = 2.70M). Do not raise without re-measuring
+    // the 502 cliff, which was pixel-volume-shaped too (2.2–3.9% at 112+).
+    maxImages: 34,
     framing: 'compact',
     factSheetScope: 'combined',
     responsesMode: 'mixed',
@@ -76,10 +90,15 @@ export const CLAUDE_PROFILE: GptModelProfile = {
   // traffic contradicted it outright (thousands of clean 200s well above it).
 };
 
-/** Pre-4.7 Claude: same render geometry, standard image-resolution tier. */
+/** Pre-4.7 Claude: same render geometry, standard image-resolution tier.
+ *  maxHeightPx MUST stay 728: the standard tier's 1568-px long-edge downscale
+ *  would shrink a 1568×2000 page and destroy glyph legibility entirely.
+ *  maxImages back to 96: pages are standard-height again. */
 export const CLAUDE_LEGACY_PROFILE: GptModelProfile = {
   ...CLAUDE_PROFILE,
   visionTier: 'standard',
+  maxHeightPx: ANTHROPIC_MAX_HEIGHT_PX,
+  history: { ...CLAUDE_PROFILE.history, maxImages: 96 },
   style: { ...BASE_STYLE },
 };
 
@@ -103,6 +122,11 @@ const CLAUDE_HISTORY_STYLE: GptRenderStyle = {
 
 export const CLAUDE_LEGIBLE_PROFILE: GptModelProfile = {
   ...CLAUDE_PROFILE,
+  // Tall pages not extended here: the 26-value exact-recall battery (PR #170)
+  // was run on 728-px pages, and misread-prone families get no unmeasured
+  // geometry changes. Re-run the battery at 172×2000 before lifting this.
+  maxHeightPx: ANTHROPIC_MAX_HEIGHT_PX,
+  history: { ...CLAUDE_PROFILE.history, maxImages: 96 },
   style: { ...BASE_STYLE },
   historyStripCols: CLAUDE_HISTORY_STRIP_COLS,
   historyStyle: { ...CLAUDE_HISTORY_STYLE },

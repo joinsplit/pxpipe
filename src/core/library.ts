@@ -2,7 +2,7 @@ import { isPxpipeSupportedModel } from './applicability.js';
 import { countCacheControlMarkers } from './measurement.js';
 import {
   renderTextToPngsWithCharLimit,
-  measureContentCols,
+  shrinkColsToContent,
   reflow,
   DENSE_CONTENT_COLS,
   DENSE_CONTENT_CHARS_PER_IMAGE,
@@ -208,9 +208,10 @@ export async function renderTextToImages(
   // bails (→ raw text) only if the source already contains ↵, which is vanishingly rare.
   const source = opts.reflow ? reflow(text) ?? text : text;
 
-  // Measure the content width. Reflowed source is one joined full-width line, so this is
-  // byte-identical to the proxy's history render.
-  const cols = opts.shrink === false ? maxCols : measureContentCols(source, maxCols);
+  // Measure the content width via shrinkColsToContent so the p95 width cap applies
+  // here exactly as in the proxy — reflowed source is one joined full-width line, so
+  // this stays byte-identical to the proxy's history render.
+  const cols = opts.shrink === false ? maxCols : shrinkColsToContent(source, maxCols, 1, style.font);
   const imgs = await renderTextToPngsWithCharLimit(source, cols, maxChars, style, maxHeightPx);
 
   let droppedChars = 0;

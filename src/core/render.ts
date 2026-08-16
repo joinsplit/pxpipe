@@ -78,6 +78,7 @@ import {
   atlasGrayRank as jbMono14GrayRank,
 } from './atlas-gray-jbmono14.js';
 import { encodeGrayPng, encodeRgbPng } from './png.js';
+import { patchTokensForTier, type AnthropicVisionTier } from './vision-cost.js';
 
 export type RenderFont = 'spleen-5x8' | 'jetbrains-mono-10' | 'jetbrains-mono-12' | 'jetbrains-mono-14';
 export const DEFAULT_RENDER_FONT: RenderFont = 'spleen-5x8';
@@ -272,6 +273,66 @@ export const LINES_PER_IMAGE = Math.max(1, Math.floor((MAX_HEIGHT_PX - 2 * PAD_Y
  *  renderer will actually use. */
 export function maxCharsPerImage(cols: number): number {
   return Math.min(Math.max(1, cols) * LINES_PER_IMAGE, READABLE_CHARS_PER_IMAGE);
+}
+
+/** Page geometry as a function of the model's Anthropic vision tier.
+ *
+ *  LIVE (2026-08-16): CLAUDE_PROFILE (Fable dense) sources its maxHeightPx from
+ *  the 'high-res' branch — validated via the count_tokens WYSIWYG probe
+ *  (scripts/probe-highres-page.mts, measured within ~3% of the patch model) and
+ *  the shape A/B on session 342dbe88. Legible/legacy Claude profiles still pin
+ *  728: legacy's standard tier would downscale a 2000-px page, and legible
+ *  families' exact-recall battery has only been run at 728.
+ *
+ *  High-res candidate: TALL-NARROW, not wide. Real transcripts are line-bound
+ *  (most lines ≪ wrap width), so extra columns are blank pixels billed at full
+ *  patch rate. Empirical A/B on session 342dbe88 (scripts/tmp/shape-ab.mts,
+ *  2026-08-16, identical 300k-char text):
+ *    std  312×728  → 58 pages, 1456 tok/page, 3.55 realized chars/tok
+ *    tall 312×2000 → 21 pages, 4032 tok/page, 3.54 realized chars/tok
+ *    wide 398×1848 → 23 pages, 4752 tok/page, 2.74 realized chars/tok (-23%)
+ *  Tall keeps chars/token flat while cutting page boundaries (cache-churn
+ *  sites) 2.76×. Derivation (Fable tier: long edge ≤2576, ≤4784 patch tokens;
+ *  the API's ≤2000 px/side rule for >20-image requests binds):
+ *    width  = 1568 px (unchanged from standard, 312 cols)
+ *    height = 2000 px → patches ⌈1568/28⌉×⌈2000/28⌉ = 56×72 = 4032 ≤ 4784 */
+export interface DensePageGeometry {
+  /** Wrap width passed to the renderer. */
+  cols: number;
+  /** Page-height cap passed to the renderer. */
+  maxHeightPx: number;
+  /** Rendered page width implied by cols (2·PAD_X + cols·CELL_W). */
+  pageWidthPx: number;
+  /** Real char capacity of a full page at this geometry. */
+  charsPerImage: number;
+  /** Anthropic visual tokens billed for a full page at this tier. */
+  patchTokens: number;
+}
+
+const HIGHRES_DENSE_COLS = DENSE_CONTENT_COLS; // width unchanged — tall, not wide
+const HIGHRES_MAX_HEIGHT_PX = 2000; // >20-image px/side rule; 56×72 = 4032 patches
+
+export function densePageGeometry(tier: AnthropicVisionTier = 'standard'): DensePageGeometry {
+  if (tier === 'high-res') {
+    const cols = HIGHRES_DENSE_COLS;
+    const maxHeightPx = HIGHRES_MAX_HEIGHT_PX;
+    const pageWidthPx = 2 * PAD_X + cols * CELL_W;
+    const rows = Math.max(1, Math.floor((maxHeightPx - 2 * PAD_Y) / CELL_H));
+    return {
+      cols,
+      maxHeightPx,
+      pageWidthPx,
+      charsPerImage: cols * rows,
+      patchTokens: patchTokensForTier(tier, pageWidthPx, maxHeightPx),
+    };
+  }
+  return {
+    cols: DENSE_CONTENT_COLS,
+    maxHeightPx: MAX_HEIGHT_PX,
+    pageWidthPx: 2 * PAD_X + DENSE_CONTENT_COLS * CELL_W,
+    charsPerImage: DENSE_CONTENT_CHARS_PER_IMAGE,
+    patchTokens: patchTokensForTier('standard', 2 * PAD_X + DENSE_CONTENT_COLS * CELL_W, MAX_HEIGHT_PX),
+  };
 }
 
 export interface RenderedImage {
@@ -577,20 +638,66 @@ export function measureLineCols(
   return w;
 }
 
-/** Always renders at full canvas width. Signature kept for transform.ts compatibility; returns cols unchanged. */
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
+/** Quantile used by the width chooser: cap the canvas near the p95 line width and
+ *  let the few over-length outliers wrap, instead of paying full-page width for
+ *  every row because ONE line is long. Probe over two live sessions (2026-08-16)
+ *  measured ~9.5% of image tokens spent on width demanded by <5% of lines. */
+export const WIDTH_CAP_QUANTILE = 0.95;
+
+/** Never narrow below this many cols regardless of quantile — pathological inputs
+ *  (one word per line) would otherwise explode the row count and OCR density. */
+export const WIDTH_CAP_MIN_COLS = 40;
+
+/** Choose the render width for `text`: the widest line (historical behavior) or the
+ *  p95 line width, whichever prices cheaper under the renderer's own cost model
+ *  (rows × row-width px). Outlier lines wrap at the capped width — content is
+ *  preserved, only the canvas narrows. Deterministic pure function of
+ *  (text, cols, markerScale, font) ⇒ cache-prefix-safe, and shared by the proxy
+ *  gate, the proxy renderer, and the SDK/export path (renderTextToImages), so all
+ *  three keep producing byte-identical geometry. Never returns MORE rows-cost than
+ *  the widest-line choice: the cap is only taken when the estimate says it wins. */
 export function shrinkColsToContent(
   text: string,
   cols: number,
   markerScale: number = 1,
   font: RenderFont = DEFAULT_RENDER_FONT,
 ): number {
-  // Real content-width measurement — delegates to measureContentCols (was historically a
-  // no-op stub). The proxy's cost gate AND renderer both call this, so sizing the canvas to
-  // the widest line here makes the proxy match the SDK/export path (renderTextToImages),
-  // which already uses measureContentCols. Never narrows below the widest line ⇒ row count
-  // (and thus image/paging count) is unchanged; only the canvas WIDTH (pixel cost) drops.
-  return measureContentCols(text, cols, markerScale, font);
+  const cap = Math.max(1, cols | 0);
+  // Per-line display widths, measured through the SAME escape+tab pipeline the
+  // renderer lays out, so wrap math stays consistent (see measureContentCols).
+  const widths: number[] = [];
+  let start = 0;
+  for (let i = 0; i <= text.length; i++) {
+    if (i === text.length || text[i] === '\n') {
+      widths.push(
+        measureLineCols(escapeMissingGlyphs(expandTabsInLine(text.slice(start, i))), markerScale, font),
+      );
+      start = i + 1;
+    }
+  }
+  let widest = 1;
+  for (const w of widths) if (w > widest) widest = w;
+  widest = Math.min(cap, widest);
+  if (widest <= WIDTH_CAP_MIN_COLS) return widest;
+
+  // p95 over NON-EMPTY lines (blank lines would drag the quantile toward zero).
+  const nonEmpty = widths.filter((w) => w > 0).sort((a, b) => a - b);
+  if (nonEmpty.length < 20) return widest; // too few lines for a stable quantile
+  const q = nonEmpty[Math.min(nonEmpty.length - 1, Math.floor(WIDTH_CAP_QUANTILE * nonEmpty.length))]!;
+  const candidate = Math.min(widest, Math.max(WIDTH_CAP_MIN_COLS, q));
+  if (candidate >= widest) return widest;
+
+  // Price both candidates with the renderer's own geometry: token cost ∝ pixel
+  // area ∝ rows × (2·PAD_X + width·cellW). Greedy wrap of uniform cells makes
+  // ceil(w/width) an exact row count per line; wide-CJK runs may wrap one row
+  // earlier in the real renderer, which only makes the cap MORE profitable.
+  const cellW = renderCellWidth({ font });
+  const cost = (width: number): number => {
+    let rows = 0;
+    for (const w of widths) rows += w <= width ? 1 : Math.ceil(w / width);
+    return rows * (2 * PAD_X + width * cellW);
+  };
+  return cost(candidate) < cost(widest) ? candidate : widest;
 }
 
 /**
@@ -1295,8 +1402,10 @@ export async function renderDensePages(
 ): Promise<RenderedImage[]> {
   const source = opts.reflow ? reflow(text) ?? text : text;
   const maxCols = Math.max(1, (opts.cols ?? DENSE_CONTENT_COLS) | 0);
-  const cols = opts.shrink === false ? maxCols : measureContentCols(source, maxCols);
   const style = opts.style ?? DENSE_RENDER_STYLE;
+  // shrinkColsToContent (not bare measureContentCols): picks up the p95 width cap
+  // so export PNGs stay byte-identical to the proxy's image blocks.
+  const cols = opts.shrink === false ? maxCols : shrinkColsToContent(source, maxCols, 1, style.font);
   const maxChars = opts.maxCharsPerImage ?? DENSE_CONTENT_CHARS_PER_IMAGE;
   const maxHeightPx = opts.maxHeightPx ?? MAX_HEIGHT_PX;
   return renderTextToPngsWithCharLimit(source, cols, maxChars, style, maxHeightPx);
