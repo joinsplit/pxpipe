@@ -50,10 +50,22 @@ re-fetches the source in sub-threshold chunks via Bash/Read. That:
 - A/B harness check: captions must not bloat the image budget
   (`scripts/ab-factsheet.mts`).
 
-## Open questions
+## Context-bloat control (decided)
 
-- Per-block size cap for exempted reads (avoid re-blowing the context the imaging
-  saved) — likely fine since Read has offset/limit.
+Won't retrieval just re-ingest what imaging saved? No, by construction:
+
+- **Capped exemption.** Store reads bypass rasterisation only below a per-call size
+  cap (~8-16KB). Above the cap, the result is imaged as usual — bulk re-reads buy a
+  PNG, not a context blowout, so they're self-defeating.
+- **Grep-first guidance in the caption.** The advertised handle should read like
+  "grep this path for specific tokens; do not read it whole", steering retrieval
+  toward small slices (a hunk, a function, one identifier's context).
+- **Strictly cheaper than today.** Current workaround = threshold-dodging chunked
+  re-reads over several turns that fetch more than needed. Targeted grep/range reads
+  fetch less, once. Retrieved slices that do land in history are subject to normal
+  collapse later, cache-stably. Net cost = full text price paid once, on demand.
+
+## Open questions
 - GC policy: age-based vs session-end sweep; interaction with multiple concurrent
   sessions sharing one proxy.
 - Whether the factsheet's exact-value list can shrink once verbatim retrieval
